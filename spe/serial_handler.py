@@ -125,6 +125,51 @@ def _close_quietly(port) -> None:
         pass
 
 
+def _in_daemon_thread(fn, *args) -> "asyncio.Future":
+    """Run ``fn(*args)`` in a daemon thread; await its result on the loop.
+
+    Not ``run_in_executor``: the default executor's threads are joined at
+    interpreter exit, so an open still waiting on a closing handle (up to
+    closing_wait, 30 s) would hold up the service's exit. If the awaiting
+    side is gone by the time ``fn`` returns (cancelled, or the loop
+    closed), a returned port is closed instead of leaking."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def settle(result, exc):
+        if fut.done():                       # the awaiting task was cancelled
+            if exc is None and result is not None:
+                _close_quietly(result)
+            return
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(result)
+
+    def run():
+        result, exc = None, None
+        try:
+            result = fn(*args)
+        except BaseException as e:           # handed to the awaiting side
+            exc = e
+        try:
+            loop.call_soon_threadsafe(settle, result, exc)
+        except RuntimeError:                 # loop closed: nobody to hand it to
+            if exc is None and result is not None:
+                _close_quietly(result)
+
+    threading.Thread(target=run, name="spe-serial-open", daemon=True).start()
+    return fut
+
+
+def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    """True iff the caller runs on ``loop``'s thread."""
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
+
+
 def _set_hupcl(port, on: bool) -> None:
     """Set or clear termios HUPCL (drop DTR/RTS on last close) on an open port."""
     import termios   # POSIX only; on Windows this raises and the caller copes
@@ -186,6 +231,10 @@ class SerialHandler:
         self._stall_after = float(getattr(polling_config, "stall_reopen", 2.0))
         self._opened_at: float = 0.0
         self._stall_hold_until: float = 0.0   # no stall reopen before this
+        # Set only by note_power_action and never reset by incoming bytes
+        # (a glitch byte while DTR toggles must not cut the hold short).
+        self._power_hold_until: float = 0.0
+        self._out_pending = 0                 # out_waiting at the last check
         self._reopen_interval = self._stall_after
         self._in_stall = False                # silence episode (log levels)
         self._stall_reopen_pending = False    # reconnect now, not in 3 s
@@ -238,6 +287,9 @@ class SerialHandler:
         # (sync to LF: 76 bytes on a 1.5K-FA). The raw-TCP pass-through replays it
         # to its clients' status requests. Exposed via ``last_csv_frame``.
         self._last_csv_raw: bytes | None = None
+        # Silence this long ends an alive period (see _note_amp_frame).
+        self._alive_threshold = float(
+            getattr(polling_config, "amp_alive_threshold", 3.0))
         # Called with each whole RCU frame (header included). Separate from
         # on_rcu_frame, which gets the payload only (the WebSocket contract).
         self._rcu_listeners: list = []
@@ -339,8 +391,10 @@ class SerialHandler:
     def last_csv_frame(self) -> Optional[bytes]:
         """The most recent CSV status frame that parsed cleanly, byte for byte
         as the amp sent it (``AA AA AA 43`` … ``2C 0D 0A``, 76 bytes on a
-        1.5K-FA). ``None`` until the first one. Not cleared when the amp goes quiet: pair it with
-        :meth:`amp_alive` to decide whether it may still be served."""
+        1.5K-FA). ``None`` until the first one, and again once the amp has
+        been silent (no CSV or RCU frame) for ``amp_alive_threshold`` s: a
+        frame from before a power cycle is never served after it. Within an
+        alive period, pair it with :meth:`amp_alive`."""
         return self._last_csv_raw
 
     def add_rcu_listener(self, callback: Callable[[bytes], None]) -> None:
@@ -376,7 +430,8 @@ class SerialHandler:
         self._loop = asyncio.get_running_loop()
         while self._running:
             try:
-                await self._open_port()
+                if not await self._open_port():
+                    continue            # stop() came during the open
                 await self._run_loop()
             except (serial.SerialException, OSError) as e:
                 logger.error(f"Serial error: {e}")
@@ -417,12 +472,30 @@ class SerialHandler:
             await asyncio.sleep(0.01)
 
     def send_command(self, command: str) -> None:
+        """Queue one command for the wire. Safe from any thread: an
+        asyncio.Queue is not thread-safe, so a call from off the loop
+        (``PowerController.power_off`` runs in an executor) is handed to
+        the loop rather than touching the queue directly."""
         cmd_bytes = COMMANDS.get(command)
-        if cmd_bytes:
-            self._command_queue.put_nowait(cmd_bytes)
-            logger.info(f"Queued command: {command}")
-        else:
+        if not cmd_bytes:
             logger.warning(f"Unknown command: {command}")
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed() and not _on_loop(loop):
+            loop.call_soon_threadsafe(self._enqueue, command, cmd_bytes)
+        else:
+            self._enqueue(command, cmd_bytes)
+
+    def _enqueue(self, command: str, cmd_bytes: bytes) -> None:
+        """On the loop. While there is no port (a reconnect, or a stall
+        reopen whose open waits up to closing_wait) a command is dropped and
+        logged: clicks made during the outage must not all go out back to
+        back when the port returns."""
+        if self._port is None:
+            logger.warning(f"Command dropped, serial port is down: {command}")
+            return
+        self._command_queue.put_nowait(cmd_bytes)
+        logger.info(f"Queued command: {command}")
 
     def set_temperature_unit(self, unit: str) -> str:
         """Update the unit stamped onto subsequent state broadcasts.
@@ -447,7 +520,9 @@ class SerialHandler:
     # Port open / close
     # ------------------------------------------------------------------
 
-    async def _open_port(self) -> None:
+    async def _open_port(self) -> bool:
+        """Open the port and start its reader. False (with nothing left
+        open) if ``stop()`` was called while the open waited."""
         log = logger.debug if self._in_stall else logger.info
         log(
             f"Connecting to {self.serial_config.port} "
@@ -457,14 +532,27 @@ class SerialHandler:
         # Off the event loop: if the previous handle is still closing (the
         # kernel waits for its unsent bytes, see _close_port), this open
         # waits for it, and the dashboard must keep running meanwhile.
-        port = await asyncio.get_running_loop().run_in_executor(
-            None, self._make_port, lines)
+        port = await _in_daemon_thread(self._make_port, lines)
+        if not self._running:
+            # stop() ran during the open and already sent RCU_OFF (or had no
+            # port to send it on). Nothing may follow it on the wire.
+            self._close_port(port)
+            return False
         try:
             _set_hupcl(port, True)   # the default; undoes the stall path's clear
         except Exception as e:
             logger.debug(f"Could not set HUPCL: {e}")
         self._port = port
         self._connected = True
+        # Anything still queued predates the outage (send_command drops
+        # while there is no port; this catches a hand-off already in flight).
+        dropped = 0
+        while not self._command_queue.empty():
+            self._command_queue.get_nowait()
+            dropped += 1
+        if dropped:
+            logger.warning(
+                f"Dropped {dropped} command(s) queued while the port was down")
         self._buffer.clear()
         self._last_byte_at = 0.0
         self._opened_at = time.monotonic()
@@ -488,6 +576,7 @@ class SerialHandler:
         # Initial status request + enable RCU.
         self._safe_write(CMD_REQUEST)
         self._safe_write(CMD_RCU_ON)
+        return True
 
     def _make_port(self, lines):
         """Open the serial port (blocking; run in an executor)."""
@@ -652,10 +741,15 @@ class SerialHandler:
         reader's port is no longer the current one (already replaced)."""
         if port is not self._port:
             return
-        self._stop_reader.set()
-        # Closing the port makes any pending write raise, and the run loop
-        # tasks will finish naturally.
-        self._close_port(port)
+        # Full teardown, not just a close: with bytes queued the close runs
+        # in the background, and pyserial keeps is_open=True and the old fd
+        # number until it returns (up to closing_wait), while the kernel
+        # frees that number at once. self._port must not point at it: the
+        # connection watchdog would never see it closed, writes would go to
+        # a dead (or reused) fd, and a stall reopen's _set_hupcl would fail
+        # and switch stall recovery off. _connection_watchdog sees None and
+        # ends the run loop, and start() reconnects.
+        self._teardown_port()
 
     def _ingest_chunk(self, chunk: bytes) -> None:
         if not chunk:
@@ -739,11 +833,17 @@ class SerialHandler:
             now = time.monotonic()
             stuck = self._output_stuck(now)    # every tick: tracks progress
             if (stuck and self._stall_after > 0
-                    and now >= self._stall_hold_until):
+                    and now >= self._stall_hold_until
+                    and now >= self._power_hold_until):
                 if self._reopen_for_stall(stuck):
                     self._out_stuck_after = min(self._out_stuck_after * 2,
                                                 _STALL_REOPEN_MAX)
                     return
+                continue
+            if self._out_pending > 0:
+                # An SPE replies only when polled, so writes that don't leave
+                # also mean silence. That is the stuck-output path's case
+                # (logged and backed off as such), not a read stall.
                 continue
             if self._stall_due(now) and self._reopen_for_stall():
                 return
@@ -752,6 +852,7 @@ class SerialHandler:
         """A reason to reopen when bytes queued for the amp have not moved
         for _OUT_STUCK_AFTER s, else None. Progress is bytes written minus
         bytes still queued, so a healthy port that is busy never counts."""
+        self._out_pending = 0
         port = self._port
         if port is None or not port.is_open:
             return None
@@ -759,6 +860,7 @@ class SerialHandler:
             waiting = int(port.out_waiting)
         except Exception:
             return None
+        self._out_pending = waiting
         sent = self._bytes_written - waiting
         if waiting <= 0 or sent != self._out_sent:
             if sent > self._out_sent:
@@ -775,7 +877,8 @@ class SerialHandler:
         if self._stall_after <= 0:
             return False
         port = self._port
-        if port is None or not port.is_open or now < self._stall_hold_until:
+        if (port is None or not port.is_open or now < self._stall_hold_until
+                or now < self._power_hold_until):
             return False
         return now - max(self._last_byte_at, self._opened_at) >= self._stall_after
 
@@ -835,7 +938,7 @@ class SerialHandler:
         sequence holds the port for 1 s: a reopen inside it would put the
         final DTR=1 on the closed handle.)"""
         self._reopen_interval = self._stall_after
-        self._stall_hold_until = time.monotonic() + max(self._stall_after,
+        self._power_hold_until = time.monotonic() + max(self._stall_after,
                                                         _POWER_HOLD)
 
     async def _poll_loop(self) -> None:
@@ -1010,7 +1113,9 @@ class SerialHandler:
                 state.p_out_peak = round(self._pout_peak, 1)
 
                 self._state = state
-                self._last_state_at = time.monotonic()
+                now = time.monotonic()
+                self._note_amp_frame(now)
+                self._last_state_at = now
                 self._last_csv_raw = raw
                 self.on_state_update(state)
         except Exception as e:
@@ -1041,10 +1146,23 @@ class SerialHandler:
         self._buffer.clear()
         self._emit_rcu_frame(payload)
 
+    def _note_amp_frame(self, now: float) -> None:
+        """Called for every CSV or RCU frame, before its timestamp is set.
+        If the amp had been silent past the alive threshold, this frame
+        starts a new alive period: the cached CSV frame belongs to the old
+        one (possibly before a power cycle, e.g. Oper on the old band), so
+        it is dropped. RCU frames alone make ``amp_alive`` true again, and
+        STANDBY can take seconds to send a fresh CSV frame."""
+        seen = [t for t in (self._last_state_at, self._last_rcu_at) if t != 0.0]
+        if seen and now - max(seen) >= self._alive_threshold:
+            self._last_csv_raw = None
+
     def _emit_rcu_frame(self, payload: bytes) -> None:
         # Stamp liveness unconditionally — even with no RCU consumer
         # subscribed, an arrived frame still proves the amp is alive.
-        self._last_rcu_at = time.monotonic()
+        now = time.monotonic()
+        self._note_amp_frame(now)
+        self._last_rcu_at = now
         # Track the TUNE LED state directly from the RCU LCD frame —
         # byte 4 bit 6 (mask 0x40). CLEAR = LED on (amp is in TUNE
         # mode, covers both "waiting for carrier" and "ATU sweeping").
